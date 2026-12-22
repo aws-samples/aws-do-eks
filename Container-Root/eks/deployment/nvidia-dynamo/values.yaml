@@ -25,7 +25,8 @@ global:
     # -- Whether this chart should install the bundled NATS subchart.
     # When true, deploys NATS and auto-configures the operator with its address.
     # When false, NATS is not deployed. Use dynamo-operator.natsAddr to point at an external instance if you are bringing your own NATS.
-    # Defaults to true (since release 1.1.0) because the Dynamo runtime's event plane (DYN_EVENT_PLANE) defaults to NATS for distributed backends (etcd/kubernetes).
+    # Upstream default is false (request/event planes default to TCP/ZMQ). Installed here so
+    # workloads that opt into NATS (DYN_EVENT_PLANE=nats, KV-router events, JetStream) work out of the box.
     install: true
 
   kai-scheduler:
@@ -67,6 +68,23 @@ global:
 
 # Dynamo operator configuration
 dynamo-operator:
+  grovePreflight:
+    # -- Validate externally managed Grove before installing/upgrading the operator. Disable only with a separate compatibility gate.
+    enabled: true
+    # -- Image containing Python 3 (standard library only). Override for an internal registry.
+    image: docker.io/library/python:3.12-slim
+    # -- Existing pull secrets for the Grove preflight image.
+    imagePullSecrets: []
+    # -- Maximum Job duration in seconds, including retries.
+    activeDeadlineSeconds: 120
+    # -- Independent preflight affinity. Does not inherit controllerManager.affinity.
+    affinity: {}
+    # -- Full replacement of the preflight pod security context. Null defaults to runAsNonRoot=true, runAsUser=65532 and seccompProfile.type=RuntimeDefault. On OpenShift, supply a context without runAsUser for admission to assign it.
+    podSecurityContext: null
+    # -- Namespace of external Grove. Empty discovers across all namespaces.
+    namespace: ""
+    # -- External Grove Deployment name. Requires namespace; empty discovers by container name.
+    deploymentName: ""
   # -- Whether to enable the Dynamo Kubernetes operator deployment
   enabled: true
 
@@ -76,10 +94,54 @@ dynamo-operator:
   # the cluster-wide operator.
   upgradeCRD: true
 
+  # Configure the read-only Jobs that validate the installed cluster state before an operator
+  # install or upgrade.
+  upgradePreflight:
+    job:
+      # -- Image containing Python 3 (standard library only). Override for an internal registry.
+      image: docker.io/library/python:3.12-slim
+      # -- Existing pull secrets shared by the upgrade preflight Jobs.
+      imagePullSecrets: []
+      # -- Maximum duration of each preflight Job in seconds, including retries.
+      activeDeadlineSeconds: 120
+      # -- Independent preflight affinity. Does not inherit controllerManager.affinity.
+      affinity: {}
+      # -- Full replacement of the preflight pod security context. Null uses runAsNonRoot: true,
+      # runAsUser: 65532, and seccompProfile.type: RuntimeDefault.
+      # Omit runAsUser on OpenShift for admission to assign the namespace UID.
+      podSecurityContext: null
+
+    checks:
+      # Reject Helm transitions that skip one or more Dynamo minor releases.
+      upgradePath:
+        # -- Per-check overrides of upgradePreflight.job. Unspecified fields inherit the shared
+        # defaults; affinity, podSecurityContext, and imagePullSecrets replace them as whole values.
+        job: {}
+        # -- Target minor (N.M) allowed for an otherwise unsupported forward upgrade.
+        # The value is ignored for other target minors and never bypasses other checks.
+        unsupportedUpgradeOverride: ""
+        # -- Target minor (N.M) allowed for an otherwise unsupported downgrade.
+        # The value is ignored for other target minors and never bypasses other checks.
+        unsupportedDowngradeOverride: ""
+
+  dgdrV1Beta2:
+    # -- EXPERIMENTAL, DEVELOPMENT CLUSTERS ONLY: Serve the unfinished DGDR v1beta2
+    # Request API with conversion and install the Run and Candidate APIs. Run and
+    # Candidate objects are persisted in etcd; incompatible schema changes may make
+    # them unreadable or block future CRD upgrades. When true, the operator
+    # reconciles v1beta2 Requests into Runs and executes each Run as an AISimulate
+    # planner Job with a publisher sidecar that persists deployment Candidates.
+    enabled: false
+    # -- EXPERIMENTAL, DEVELOPMENT CLUSTERS ONLY: With dgdrV1Beta2.enabled, grant every
+    # Planner ServiceAccount what Planner live retune (retune.executor: dgdr) needs:
+    # create, read and delete DGDR v1beta2 Requests, read their Runs and Candidates,
+    # and read, create, update and delete any Lease in the namespace.
+    plannerLiveRetune: false
+
   # Environment variables to pass to operator Deployment.
   env: []
 
-  # -- NATS server address for operator communication (leave empty to use the bundled NATS chart). Format: `nats://hostname:4222`
+  # -- NATS server address for operator communication. When empty, the operator uses bundled NATS only if global.nats.install=true; otherwise NATS is not configured. Format: `nats://hostname:4222`
   natsAddr: ""
 
   # -- etcd server address for an external etcd instance. Only needed when using external etcd without the bundled subchart. Format: `http://hostname:2379` or `https://hostname:2379`
@@ -87,6 +149,15 @@ dynamo-operator:
 
   # -- URL for the Model Express server if not deployed by this helm chart. This is ignored if Model Express server is installed by this helm chart (global.model-express.enabled is true).
   modelExpressURL: ""
+
+  # The LPX scheduler and its CRDs must be installed separately.
+  lpx:
+    # -- EXPERIMENTAL: Enable the Dynamo operator's LPX integration. Startup requires the
+    # externally installed scheduling.lpu.nvidia.com/v1alpha1 LpuPipelineRequest API.
+    enabled: false
+    # -- Configure the LPU model registry used by the LPX integration.
+    modelRegistryURL: ""
+
   # -- DEVELOPMENT AND TESTING ONLY: Namespace-restricted mode is not supported for production. Use cluster-wide mode for production deployments.
   namespaceRestriction:
     # -- DEVELOPMENT AND TESTING ONLY: Enable namespace-restricted reconciliation and admission. Not supported for production.
@@ -129,7 +200,7 @@ dynamo-operator:
         # -- Official NVIDIA Dynamo operator image repository
         repository: "nvcr.io/nvidia/ai-dynamo/kubernetes-operator"
         # -- Image tag. Leave empty: the chart then uses its own appVersion, which is the
-        # only combination the chart guarantees (a pinned tag breaks when DYNAMO_VERSION moves —
+        # only combination the chart guarantees (a pinned tag breaks when DYNAMO_VERSION moves -
         # e.g. the 1.4.0 chart passes --operator-image, a flag the 1.3.1 manager binary lacks,
         # and the operator CrashLoops with "flag provided but not defined").
         tag: ""
@@ -286,7 +357,7 @@ grove:
   affinity: {}
   crdInstaller:
     # -- Upgrade Grove CRDs before the bundled operator starts.
-    enabled: true
+    upgradeCRDs: true
   config:
     server:
       healthProbes:
